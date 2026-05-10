@@ -12,7 +12,8 @@ else:
 
 import argparse
 parser = argparse.ArgumentParser()
-parser.add_argument("--yaml_file", type=str, default="./tseqdar/dataprocess_example.yaml", help="Path to the YAML config file")
+default_yaml_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataprocess_example.yaml")
+parser.add_argument("--yaml_file", type=str, default=default_yaml_file, help="Path to the YAML config file")
 args = parser.parse_args()
 
 try:
