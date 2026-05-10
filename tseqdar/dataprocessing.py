@@ -15,8 +15,18 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--yaml_file", type=str, default="./tseqdar/dataprocess_example.yaml", help="Path to the YAML config file")
 args = parser.parse_args()
 
-with open(args.yaml_file) as f:
-    config = yaml.safe_load(f) or {}
+try:
+    with open(args.yaml_file) as f:
+        config = yaml.safe_load(f) or {}
+except FileNotFoundError:
+    parser.error(f"YAML config file not found: {args.yaml_file}")
+except yaml.YAMLError as exc:
+    parser.error(f"Invalid YAML in config file '{args.yaml_file}': {exc}")
+
+if not isinstance(config, dict):
+    parser.error(
+        f"Invalid YAML config in '{args.yaml_file}': top-level document must be a mapping/object."
+    )
 
 paths = config.get("paths", {}) or {}
 defaults = config.get("defaults", {}) or {}
