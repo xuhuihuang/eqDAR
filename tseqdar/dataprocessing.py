@@ -3,6 +3,7 @@ import torch
 from torch_geometric.data import Data
 import mdtraj as md
 import pickle, glob, os
+import yaml
 from tqdm import tqdm   
 if torch.cuda.is_available():
     device = torch.device('cuda')
@@ -11,19 +12,32 @@ else:
 
 import argparse
 parser = argparse.ArgumentParser()
-parser.add_argument("--pdb_file", type=str, default="./fixed.pdb", help="Path to the PDB file")
-parser.add_argument("--cutoff", type=float, default=0.5, help="Cutoff distance in nm")
-parser.add_argument("--cg_degree", type=int, default=1, help="Coarse-graining degree")
-parser.add_argument("--input_dir", type=str, default="./traj_dt1ns", help="Input directory containing trajectory files")
-parser.add_argument("--output_dir", type=str, default="./graph", help="Output directory for processed data")
+parser.add_argument("--yaml_file", type=str, default="./tseqdar/dataprocess_example.yaml", help="Path to the YAML config file")
 args = parser.parse_args()
 
-pdb_file = args.pdb_file
-cutoff = args.cutoff  # nm
-cg_degree = args.cg_degree
-input_dir = args.input_dir
-output_dir = args.output_dir
+with open(args.yaml_file) as f:
+    config = yaml.safe_load(f) or {}
+
+paths = config.get("paths", {}) or {}
+defaults = config.get("defaults", {}) or {}
+chains = config.get("chains", {}) or {}
+
+pdb_file = paths.get("pdb_file", "./fixed.pdb")
+cutoff = defaults.get("cutoff", 0.5)  # nm
+cg_degree = defaults.get("cg_degree", 1)
+selection = defaults.get("selection", "auto")
+input_dir = paths.get("input_dir", "./traj_dt1ns")
+output_dir = paths.get("output_dir", "./graph")
 os.makedirs(output_dir, exist_ok=True)
+
+def get_chain_config(chain):
+    return chains.get(chain, {}) or {}
+
+def get_chain_value(chain, key, default):
+    return get_chain_config(chain).get(key, default)
+
+def get_chain_cutoff(chain):
+    return float(get_chain_value(chain, "cutoff", cutoff))
 
 def average_position(positions, box):
     box_inv = np.linalg.inv(box)
@@ -43,19 +57,25 @@ def find_cg_pos(ca_pos,cg_degree,box,dic_chain,node_chain):
     """
     cg_pos = []
     cg_index = []
+    cg_chain = []
+    cg_cutoff = []
     count = 0
     for i in dic_chain.keys():
+        chain_cg_degree = int(get_chain_value(i, "cg_degree", cg_degree))
+        chain_cutoff = get_chain_cutoff(i)
         chain_mask = np.where(node_chain == dic_chain[i])[0]
         chain_pos = ca_pos[chain_mask]
-        for j in range(len(chain_pos)//cg_degree+int(len(chain_pos)%cg_degree !=0)):
-            window = chain_pos[j*cg_degree:(j+1)*cg_degree]
+        for j in range(len(chain_pos)//chain_cg_degree+int(len(chain_pos)%chain_cg_degree !=0)):
+            window = chain_pos[j*chain_cg_degree:(j+1)*chain_cg_degree]
             cg_index.extend([count]*len(window))
+            cg_chain.append(dic_chain[i])
+            cg_cutoff.append(chain_cutoff)
             count += 1
             if len(window) == 1:
                 cg_pos.append(window[0])
             else:
                 cg_pos.append(average_position(window,box))
-    return np.array(cg_pos), np.array(cg_index)
+    return np.array(cg_pos), np.array(cg_index), np.array(cg_chain), np.array(cg_cutoff)
 
 def periodic_boundary(diff, box):
     box_inv = torch.linalg.inv(box)
@@ -69,6 +89,8 @@ def find_neighbors(pos, box, cutoff, max_num_neighbors=20, loop=True, direction=
     diff = pos.unsqueeze(0) - pos.unsqueeze(1)  # [N, N, 3]
     diff = periodic_boundary(diff, box)
     dist2 = (diff ** 2).sum(dim=-1)  # [N, N]
+    if isinstance(cutoff, torch.Tensor):
+        cutoff = torch.maximum(cutoff.unsqueeze(0), cutoff.unsqueeze(1))
     mask = (dist2 < cutoff ** 2)
     if not loop:
         mask &= ~torch.eye(N, dtype=torch.bool, device=pos.device)
@@ -144,7 +166,10 @@ for chain in dic_chain.keys():
     chain_id = dic_chain[chain]
     chain_mask = (chain_num == chain_id) # atomic
     chain_red = red_num[chain_mask] # atomic
-    if not np.any(np.isin(np.unique(chain_red), pro_red_num)): # permits nonstandard residues
+    chain_selection = get_chain_value(chain, "selection", selection)
+    if isinstance(chain_selection, str):
+        chain_selection = chain_selection.lower()
+    if chain_selection == "heavy" or (chain_selection == "auto" and not np.any(np.isin(np.unique(chain_red), pro_red_num))): # permits nonstandard residues
         chain_mask &= (ele_num != dic_ele['H'])  # heavy atom
         chain_emb = ele_num[chain_mask]
         mode = 'heavy'
@@ -186,11 +211,13 @@ for i,file in tqdm(enumerate(files)):
     pos = traj.xyz
     for xyz in pos:
         sele_pos = xyz[node_mask]
-        cg_pos, cg_index = find_cg_pos(sele_pos,cg_degree,box=traj.unitcell_vectors[0],dic_chain=dic_chain,node_chain=node_chain)
-        edge_index, edge_weight, edge_vec = find_neighbors(torch.tensor(cg_pos),torch.tensor(traj.unitcell_vectors[0]), cutoff)
+        cg_pos, cg_index, cg_chain, cg_cutoff = find_cg_pos(sele_pos,cg_degree,box=traj.unitcell_vectors[0],dic_chain=dic_chain,node_chain=node_chain)
+        edge_index, edge_weight, edge_vec = find_neighbors(torch.tensor(cg_pos),torch.tensor(traj.unitcell_vectors[0]), torch.tensor(cg_cutoff))
         traj_data.append(Data(z=torch.tensor(node_embed),
                               pos=torch.tensor(cg_pos),
                               cg_index = torch.tensor(cg_index),
+                              cg_chain = torch.tensor(cg_chain),
+                              cg_cutoff = torch.tensor(cg_cutoff),
                               edge_index = edge_index,
                               edge_weight = edge_weight,
                               edge_vec = edge_vec

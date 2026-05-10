@@ -1,0 +1,19 @@
+paths:
+  pdb_file: ./fixed.pdb
+  input_dir: ./traj_dt1ns
+  output_dir: ./graph
+
+defaults:
+  cutoff: 0.5
+  cg_degree: 1
+  selection: auto
+
+chains:
+  A:
+    selection: CA
+    cg_degree: 1
+    cutoff: 0.5
+  B:
+    selection: heavy
+    cg_degree: 2
+    cutoff: 0.4
